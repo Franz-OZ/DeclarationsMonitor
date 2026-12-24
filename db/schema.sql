@@ -291,4 +291,33 @@ create index on app.business (declaration_id);
 create index on app.linked_business (declaration_id);
 create index on app.security (declaration_id);
 
+-- ---------- app: political donations, from the State Audit Office (sync/donations.py) ----------
+
+-- One row per personal or company number. The number is for matching only and must never reach the website.
+create table app.donor (
+  id         integer generated always as identity primary key,
+  number     text not null unique,
+  name       text not null,   -- as spelled in the newest donation
+  legal_form text not null
+);
+
+create table app.party (
+  id   integer generated always as identity primary key,
+  name text not null unique
+);
+
+create table app.donation (
+  id         bigint generated always as identity primary key,
+  donor_id   integer not null references app.donor (id),
+  donor_name text not null,   -- as spelled in this donation
+  party_id   integer not null references app.party (id),
+  donated_on date not null,
+  amount     numeric not null,  -- lari
+  kind       text not null,
+  loaded_at  timestamptz not null default now()  -- a year is replaced whole, so the newest is the last update
+);
+
+create index on app.donation (donated_on);
+create index on app.donation (donor_id);
+
 commit;

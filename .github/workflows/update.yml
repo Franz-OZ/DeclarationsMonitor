@@ -1,8 +1,14 @@
-name: Update declarations
+name: Update data and website
+
+# Every night: 1. import new declarations and donations  2. rebuild the website  3. publish it.
+# The website is published only while the repository variable PUBLISH_SITE is "yes"
+# (Settings > Secrets and variables > Actions > Variables).
 
 on:
   schedule:
     - cron: "17 2 * * *"  # 06:17 in Tbilisi
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -15,14 +21,77 @@ jobs:
   update:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    outputs:
+      ready: ${{ steps.upload.outcome == 'success' }}
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
           cache: pip
           cache-dependency-path: sync/requirements.txt
-      - run: pip install -r sync/requirements.txt
-      - run: python sync/sync.py update
+      - id: install
+        run: pip install -r sync/requirements.txt
+
+      # If one source is down, the other is still imported and the website still rebuilt.
+      # The run is then marked as failed, and GitHub sends an email.
+      - name: Import declarations
+        run: python sync/sync.py update
+      - name: Import donations
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python sync/donations.py update
+
+      # The copy of the data from the last build, so that only what changed is read from Neon.
+      - uses: actions/cache/restore@v6
+        if: ${{ !cancelled() }}
+        with:
+          path: site/.cache
+          key: site-data-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: site-data-
+      - name: Build the website
+        id: build
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: python site/build.py
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        with:
+          path: site/.cache
+          key: site-data-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - id: upload
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && vars.PUBLISH_SITE == 'yes' }}
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: site/dist
+          retention-days: 1
+
+  publish:
+    needs: update
+    if: ${{ !cancelled() && needs.update.outputs.ready == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
+
+  # GitHub turns off schedules in public repositories after 60 days without activity. This turns it on again each time.
+  stay-on:
+    if: ${{ github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - run: gh api --method PUT "repos/$GITHUB_REPOSITORY/actions/workflows/update.yml/enable"
         env:
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          GH_TOKEN: ${{ github.token }}

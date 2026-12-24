@@ -2,6 +2,7 @@
 
   python sync/sync.py year 2026          load every declaration of a year (safe to rerun)
   python sync/sync.py update             import what is new on the site, if anything (scheduled nightly)
+  python sync/sync.py update --full      the same, but read the site's whole list (happens by itself on Sundays)
   python sync/sync.py import FILE.json   load declarations saved from the API
   python sync/sync.py check              compare the tables with the stored JSON
 """
@@ -24,10 +25,12 @@ import requests
 from psycopg.types.json import Jsonb
 
 SITE = "https://declaration.sao.ge"
+WAITS = 5, 15, 45, 90  # seconds before each new attempt when the site does not answer
 WORKERS = 3          # parallel requests; keep low, this is a public service
 BATCH = 50           # declarations per database transaction
 START = date(2023, 1, 1)  # earlier declarations use another format and are out of scope
 LOCK_KEY = 72616301
+ON_GITHUB = "GITHUB_ACTIONS" in os.environ
 
 _local = threading.local()
 
@@ -37,15 +40,15 @@ _local = threading.local()
 def get(path, params):
     if not hasattr(_local, "session"):
         _local.session = requests.Session()
-    for attempt in range(4):
+    for wait in (*WAITS, None):
         try:
             r = _local.session.get(SITE + path, params=params, timeout=60)
             r.raise_for_status()
             return r
         except requests.RequestException:
-            if attempt == 3:
+            if wait is None:
                 raise
-            time.sleep(2 ** attempt * 2)
+            time.sleep(wait)
 
 
 def squash(s):
@@ -57,12 +60,19 @@ def list_page(page, year=None):
     text = get("/Home/DeclarationList",
                {"isOpenFormat": "True", "YearSelectedValues": year, "page": page}).text
     rows = []
-    for block in text.split('class="declaration1"')[1:]:
-        rows.append((int(re.search(r"DownloadPdf/(\d+)", block)[1]),
-                     squash(html.unescape(re.search(r"<h3>(.*?)</h3>", block, re.S)[1])),
-                     to_date(re.search(r"\d\d\.\d\d\.\d{4}", block)[0])))
-    last = max([int(n) for n in re.findall(r"changePage\((\d+), \d+\)", text)] + [page])
-    return rows, last, int(re.search(r"DeclarationCountDiv\D+(\d+)", text)[1])
+    try:
+        for block in text.split('class="declaration1"')[1:]:
+            rows.append((int(re.search(r"DownloadPdf/(\d+)", block)[1]),
+                         squash(html.unescape(re.search(r"<h3>(.*?)</h3>", block, re.S)[1])),
+                         to_date(re.search(r"\d\d\.\d\d\.\d{4}", block)[0])))
+        last = max([int(n) for n in re.findall(r"changePage\((\d+), \d+\)", text)] + [page])
+        total = int(re.search(r"DeclarationCountDiv\D+(\d+)", text)[1])
+    except TypeError:
+        raise ValueError(f"page {page} of the site's list cannot be read: its layout may have changed") from None
+    # An unreadable list must never pass for "nothing new".
+    if page == 1 and year is None and not rows:
+        raise ValueError("the site's list came back empty")
+    return rows, last, total
 
 
 def list_year(year):
@@ -235,7 +245,15 @@ def connect():
                 os.environ["DATABASE_URL"] = line.split("=", 1)[1].strip().strip("\"'")
     # Neon's pooled address doesn't support the session lock taken below.
     url = os.environ["DATABASE_URL"].replace("-pooler.", ".", 1)
-    return psycopg.connect(url, autocommit=True, connect_timeout=30, keepalives_idle=30)
+    for attempt in range(3):
+        try:
+            return psycopg.connect(url, autocommit=True, connect_timeout=30, keepalives_idle=30)
+        except psycopg.OperationalError:
+            if attempt == 2:
+                if ON_GITHUB:  # the full message names the server and the user, and these logs are public
+                    sys.exit("Could not connect to the database.")
+                raise
+            time.sleep(10)
 
 
 def copy(cur, table, columns, rows):
@@ -430,20 +448,25 @@ def cmd_year(year):
     return run
 
 
-def cmd_update():
+def cmd_update(full=False):
+    # The total can hide a new declaration if another was taken down the same day, so once a week the whole list is read.
+    full = full or date.today().weekday() == 6
     # 1. Anything new? One request: the site's total, and the newest page.
     newest, _, total = list_page(1)
-    with connect() as conn, Run(conn) as run:
+    with connect() as conn:
         known = known_ids(conn)
         last = conn.execute("select site_total from raw.sync_run where site_total is not null "
                             "order by id desc limit 1").fetchone()
-        if last and last[0] == total and all(i in known for i, _, _ in newest):
+        if not full and last and last[0] == total and all(i in known for i, _, _ in newest):
             print(f"Nothing new: still {total} declarations on the site.", flush=True)
-            run.site_total = total
+            with Run(conn) as run:
+                run.site_total = total
             return run
-        # 2. Which ones?
-        new = find_new(known, total - last[0] if last else None)
-        print(f"{total} on the site, {last[0] if last else 'unknown'} last time: {len(new)} to import", flush=True)
+    # 2. Which ones?
+    new = find_new(known, None if full or not last else total - last[0])
+    print(f"{total} on the site, {last[0] if last else 'unknown'} last time: {len(new)} to import"
+          f"{' (whole list read)' if full else ''}", flush=True)
+    with connect() as conn, Run(conn) as run:
         # 3. Import only those.
         wanted = defaultdict(set)
         for i, name, submitted in new:
@@ -490,7 +513,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("year").add_argument("year", type=int)
-    sub.add_parser("update")
+    sub.add_parser("update").add_argument("--full", action="store_true")
     sub.add_parser("import").add_argument("file")
     sub.add_parser("check")
     a = p.parse_args()
@@ -500,7 +523,7 @@ def main():
         with connect() as conn:
             sys.exit(0 if cmd_check(conn) else 1)
     run = {"year": lambda: cmd_year(a.year),
-           "update": cmd_update,
+           "update": lambda: cmd_update(a.full),
            "import": lambda: cmd_import(a.file)}[a.cmd]()
     sys.exit(1 if run.failures else 0)
 
